@@ -7,13 +7,17 @@ use smithay::{
 use tracing::{debug, error};
 
 const BASE_SAFETY_MARGIN: Duration = Duration::from_millis(3);
+const SAFETY_MARGIN_STEP: Duration = Duration::from_millis(2);
+const SAFETY_MARGIN_DECAY: Duration = Duration::from_micros(50);
 const SAMPLE_TIME_WINDOW: usize = 5;
+const SUBMIT_PEAK_WINDOW: usize = 30;
 
 pub struct Timings {
     refresh_interval_ns: Option<NonZeroU64>,
     min_refresh_interval_ns: Option<NonZeroU64>,
     vrr: bool,
     vendor: Option<u32>,
+    safety_margin: Duration,
 
     pub pending_frame: Option<PendingFrame>,
     pub previous_frames: VecDeque<Frame>,
@@ -87,6 +91,7 @@ impl Timings {
             min_refresh_interval_ns,
             vrr,
             vendor,
+            safety_margin: BASE_SAFETY_MARGIN,
 
             pending_frame: None,
             previous_frames: VecDeque::new(),
@@ -102,16 +107,17 @@ impl Timings {
 
     pub fn set_refresh_interval(&mut self, interval: Option<Duration>) {
         self.refresh_interval_ns = interval
-            .map(|duration| duration.subsec_nanos() as u64)
-            .and_then(NonZeroU64::new);
+        .map(|duration| duration.subsec_nanos() as u64)
+        .and_then(NonZeroU64::new);
+        self.safety_margin = BASE_SAFETY_MARGIN;
 
         self.previous_frames.clear();
     }
 
     pub fn set_min_refresh_interval(&mut self, min_interval: Option<Duration>) {
         self.min_refresh_interval_ns = min_interval
-            .map(|duration| duration.subsec_nanos() as u64)
-            .and_then(NonZeroU64::new);
+        .map(|duration| duration.subsec_nanos() as u64)
+        .and_then(NonZeroU64::new);
     }
 
     pub fn set_vrr(&mut self, vrr: bool) {
@@ -125,9 +131,9 @@ impl Timings {
     pub fn start_render(&mut self, clock: &Clock<Monotonic>) {
         self.pending_frame = Some(PendingFrame {
             render_start: clock.now(),
-            render_duration_elements: None,
-            render_duration_draw: None,
-            presentation_submitted: None,
+                                  render_duration_elements: None,
+                                  render_duration_draw: None,
+                                  presentation_submitted: None,
         });
     }
 
@@ -141,7 +147,7 @@ impl Timings {
         if let Some(frame) = self.pending_frame.as_mut() {
             frame.render_duration_draw = Some(
                 Time::elapsed(&frame.render_start, clock.now())
-                    - frame.render_duration_elements.unwrap_or(Duration::ZERO),
+                - frame.render_duration_elements.unwrap_or(Duration::ZERO),
             );
         }
     }
@@ -167,11 +173,28 @@ impl Timings {
                     new_frame.frame_time().as_millis()
                 );
             }
-            self.previous_frames.push_back(new_frame);
+            if !self.vrr
+                && let Some(refresh_interval_ns) = self.refresh_interval_ns
+                {
+                    let refresh_interval = Duration::from_nanos(refresh_interval_ns.get());
+                    // Allow minor phase jitter before treating a frame as a missed VBlank.
+                    let tolerance = refresh_interval / 8;
 
-            if let Some(overflow) = self.previous_frames.len().checked_sub(Self::CLEANUP * 2) {
-                self.previous_frames = self.previous_frames.split_off(overflow + Self::CLEANUP);
-            }
+                    if new_frame.frame_time() > refresh_interval + tolerance {
+                        self.safety_margin =
+                        (self.safety_margin + SAFETY_MARGIN_STEP).min(refresh_interval);
+                    } else {
+                        self.safety_margin = self
+                        .safety_margin
+                        .saturating_sub(SAFETY_MARGIN_DECAY)
+                        .max(BASE_SAFETY_MARGIN);
+                    }
+                }
+                self.previous_frames.push_back(new_frame);
+
+                if let Some(overflow) = self.previous_frames.len().checked_sub(Self::CLEANUP * 2) {
+                    self.previous_frames = self.previous_frames.split_off(overflow + Self::CLEANUP);
+                }
         }
     }
 
@@ -181,53 +204,53 @@ impl Timings {
 
     pub fn max_rendertime(&self) -> Duration {
         self.previous_frames
-            .iter()
-            .map(|f| f.render_time())
-            .max()
-            .unwrap_or(Duration::ZERO)
+        .iter()
+        .map(|f| f.render_time())
+        .max()
+        .unwrap_or(Duration::ZERO)
     }
 
     pub fn min_rendertime(&self) -> Duration {
         self.previous_frames
-            .iter()
-            .map(|f| f.render_time())
-            .min()
-            .unwrap_or(Duration::ZERO)
+        .iter()
+        .map(|f| f.render_time())
+        .min()
+        .unwrap_or(Duration::ZERO)
     }
 
     pub fn max_frametime(&self, window: usize) -> Duration {
         self.previous_frames
-            .iter()
-            .rev()
-            .take(window)
-            .map(|f| f.frame_time())
-            .max()
-            .unwrap_or(Duration::ZERO)
+        .iter()
+        .rev()
+        .take(window)
+        .map(|f| f.frame_time())
+        .max()
+        .unwrap_or(Duration::ZERO)
     }
 
     pub fn min_frametime(&self, window: usize) -> Duration {
         self.previous_frames
-            .iter()
-            .rev()
-            .take(window)
-            .map(|f| f.frame_time())
-            .min()
-            .unwrap_or(Duration::ZERO)
+        .iter()
+        .rev()
+        .take(window)
+        .map(|f| f.frame_time())
+        .min()
+        .unwrap_or(Duration::ZERO)
     }
 
     pub fn avg_rendertime(&self) -> Duration {
         let Some(sum_rendertime) = self
-            .previous_frames
-            .iter()
-            .map(|f| f.render_time())
-            .try_fold(Duration::ZERO, |acc, x| acc.checked_add(x))
+        .previous_frames
+        .iter()
+        .map(|f| f.render_time())
+        .try_fold(Duration::ZERO, |acc, x| acc.checked_add(x))
         else {
             return Duration::ZERO;
         };
 
         sum_rendertime
-            .checked_div(self.previous_frames.len() as u32)
-            .unwrap_or(Duration::ZERO)
+        .checked_div(self.previous_frames.len() as u32)
+        .unwrap_or(Duration::ZERO)
     }
 
     pub fn avg_submittime(&self, window: usize) -> Option<Duration> {
@@ -237,13 +260,28 @@ impl Timings {
 
         Some(
             self.previous_frames
-                .iter()
-                .rev()
-                .take(window)
-                .map(|f| f.submit_time())
-                .try_fold(Duration::ZERO, |acc, x| acc.checked_add(x))?
-                / (window.min(self.previous_frames.len()) as u32),
+            .iter()
+            .rev()
+            .take(window)
+            .map(|f| f.submit_time())
+            .try_fold(Duration::ZERO, |acc, x| acc.checked_add(x))?
+            / (window.min(self.previous_frames.len()) as u32),
         )
+    }
+
+    /// Returns the peak submit duration over up to `window` recent frames
+    /// once at least `min_samples` frames are available.
+    pub fn peak_submittime(&self, min_samples: usize, window: usize) -> Option<Duration> {
+        if self.previous_frames.len() < min_samples || window == 0 {
+            return None;
+        }
+
+        self.previous_frames
+        .iter()
+        .rev()
+        .take(window)
+        .map(|f| f.submit_time())
+        .max()
     }
 
     pub fn avg_frametime(&self, window: usize) -> Option<Duration> {
@@ -253,12 +291,12 @@ impl Timings {
 
         Some(
             self.previous_frames
-                .iter()
-                .rev()
-                .take(window)
-                .map(|f| f.frame_time())
-                .try_fold(Duration::ZERO, |acc, x| acc.checked_add(x))?
-                / (window.min(self.previous_frames.len()) as u32),
+            .iter()
+            .rev()
+            .take(window)
+            .map(|f| f.frame_time())
+            .try_fold(Duration::ZERO, |acc, x| acc.checked_add(x))?
+            / (window.min(self.previous_frames.len()) as u32),
         )
     }
 
@@ -286,9 +324,9 @@ impl Timings {
             return Duration::ZERO;
         };
         let Some(last_presentation_time): Option<Duration> = self
-            .previous_frames
-            .back()
-            .map(|frame| frame.presentation_presented.into())
+        .previous_frames
+        .back()
+        .map(|frame| frame.presentation_presented.into())
         else {
             return Duration::ZERO;
         };
@@ -313,7 +351,7 @@ impl Timings {
 
         let since_last = now - last_presentation_time;
         let since_last_ns =
-            since_last.as_secs() * 1_000_000_000 + u64::from(since_last.subsec_nanos());
+        since_last.as_secs() * 1_000_000_000 + u64::from(since_last.subsec_nanos());
         let to_next_ns = (since_last_ns / refresh_interval_ns + 1) * refresh_interval_ns;
 
         // If VRR is enabled and more than one frame passed since last presentation, assume that we
@@ -331,9 +369,9 @@ impl Timings {
             return true;
         };
         let Some(last_presentation_time): Option<Duration> = self
-            .previous_frames
-            .back()
-            .map(|frame| frame.presentation_presented.into())
+        .previous_frames
+        .back()
+        .map(|frame| frame.presentation_presented.into())
         else {
             return true;
         };
@@ -351,7 +389,7 @@ impl Timings {
         };
 
         let next_presentation_time =
-            last_presentation_time + Duration::from_nanos(min_refresh_interval_ns);
+        last_presentation_time + Duration::from_nanos(min_refresh_interval_ns);
         let deadline = next_presentation_time.saturating_sub(
             if let Some(avg_submittime) = self.avg_submittime(SAMPLE_TIME_WINDOW) {
                 avg_submittime
@@ -381,11 +419,13 @@ impl Timings {
             return Duration::ZERO;
         }
 
-        let Some(avg_submittime) = self.avg_submittime(SAMPLE_TIME_WINDOW) else {
-            return estimated_presentation_time.saturating_sub(baseline + BASE_SAFETY_MARGIN);
+        let Some(peak_submittime) =
+        self.peak_submittime(SAMPLE_TIME_WINDOW, SUBMIT_PEAK_WINDOW)
+        else {
+            return estimated_presentation_time.saturating_sub(baseline + self.safety_margin);
         };
 
-        let margin = avg_submittime + BASE_SAFETY_MARGIN;
+        let margin = peak_submittime + self.safety_margin;
         estimated_presentation_time.saturating_sub(margin)
     }
 }
